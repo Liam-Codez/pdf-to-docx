@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import statistics
+from dataclasses import dataclass
 
 from .models import (
     BBox,
@@ -12,6 +13,7 @@ from .models import (
     ImageBlock,
     ListBlock,
     ListItem,
+    PageIR,
     ParagraphBlock,
     TableBlock,
     TextAlignment,
@@ -183,8 +185,6 @@ def _partition_columns(
         return [segments]
 
     seg_boxes = [BBox.union_all([s.bbox for s in sg]) for sg in segments]
-    mid_lo = 0.38 * page_width_pt
-    mid_hi = 0.62 * page_width_pt
 
     # Test candidate vertical gutter X positions across the middle of the page
     best_gutter_x: float | None = None
@@ -195,7 +195,7 @@ def _partition_columns(
         crossing = 0
         left_prose = 0
         right_prose = 0
-        for box, sg in zip(seg_boxes, segments):
+        for box, sg in zip(seg_boxes, segments, strict=False):
             if box.x0 < gx - 6.0 and box.x1 > gx + 6.0:
                 # Ignore full-width top/bottom titles when checking body columns
                 if box.width < 0.68 * page_width_pt:
@@ -227,7 +227,7 @@ def _partition_columns(
             groups.append(list(col_right))
             col_right.clear()
 
-    for box, sg in zip(seg_boxes, segments):
+    for box, sg in zip(seg_boxes, segments, strict=False):
         if box.x0 < best_gutter_x - 6.0 and box.x1 > best_gutter_x + 6.0:
             flush_cols()
             groups.append([sg])
@@ -287,7 +287,7 @@ def _assign_ocr_font_sizes(lines: list[TextLine], default_font_size_pt: float = 
     vis_heights = [estimate_line_visual_height(ln.spans) for ln in lines]
     # Body height is estimated from lines with >= 20 characters (falls back to all lines)
     body_candidates = [
-        h for ln, h in zip(lines, vis_heights) if len(ln.text) >= 20
+        h for ln, h in zip(lines, vis_heights, strict=True) if len(ln.text) >= 20
     ]
     if not body_candidates:
         body_candidates = vis_heights
@@ -295,7 +295,7 @@ def _assign_ocr_font_sizes(lines: list[TextLine], default_font_size_pt: float = 
     if median_h <= 1.0:
         median_h = 10.0
 
-    for ln, vh in zip(lines, vis_heights):
+    for ln, vh in zip(lines, vis_heights, strict=True):
         ratio = vh / median_h
         if ratio >= 1.65:
             snapped = round(default_font_size_pt * min(2.0, ratio) * 2.0) / 2.0
@@ -362,32 +362,36 @@ def build_page_blocks(
         median_font_size = default_font_size_pt
         median_line_h = default_font_size_pt
 
-    # Partition lines into vertical slices interrupted by ruled tables or figures so lines
-    # above a table never merge with lines below a table!
+    # Interleave tables/figures into the reading-ordered line sequence. A global sort by
+    # (y, x) would re-scramble multi-column pages, so the line order is preserved and any
+    # obstacle (table/figure) above the next line is emitted at that point.
     fixed_obstacles: list[Block] = [*tables, *images]
-    fixed_obstacles.sort(key=lambda b: (b.bbox.y0, b.bbox.x0))
+    fixed_obstacles.sort(key=lambda b: (b.bbox.cy, b.bbox.x0))
 
-    line_slices = _slice_lines_around_obstacles(clean_lines, fixed_obstacles)
+    all_blocks: list[Block] = []
+    run_buf: list[TextLine] = []
+    obs_idx = 0
 
-    text_and_borderless_blocks: list[Block] = []
-    for slice_lines in line_slices:
-        if detect_borderless_tables and len(slice_lines) >= 3:
+    def emit_run() -> None:
+        if not run_buf:
+            return
+        if detect_borderless_tables and len(run_buf) >= 3:
             mixed = split_lines_and_borderless_tables(
-                slice_lines,
+                list(run_buf),
                 median_height=median_line_h,
                 default_font=default_font,
                 default_font_size_pt=max(9.5, default_font_size_pt - 0.5),
             )
         else:
-            mixed = list(slice_lines)
+            mixed = list(run_buf)
 
-        run_buf: list[TextLine] = []
+        sub_run: list[TextLine] = []
         for item in mixed:
             if isinstance(item, TableBlock):
-                if run_buf:
-                    text_and_borderless_blocks.extend(
+                if sub_run:
+                    all_blocks.extend(
                         _lines_to_semantic_blocks(
-                            run_buf,
+                            sub_run,
                             median_font_size=median_font_size,
                             median_line_h=median_line_h,
                             content_left=content_left,
@@ -397,15 +401,14 @@ def build_page_blocks(
                             default_font_size_pt=default_font_size_pt,
                         )
                     )
-                    run_buf.clear()
-                text_and_borderless_blocks.append(item)
+                    sub_run = []
+                all_blocks.append(item)
             else:
-                run_buf.append(item)
-
-        if run_buf:
-            text_and_borderless_blocks.extend(
+                sub_run.append(item)
+        if sub_run:
+            all_blocks.extend(
                 _lines_to_semantic_blocks(
-                    run_buf,
+                    sub_run,
                     median_font_size=median_font_size,
                     median_line_h=median_line_h,
                     content_left=content_left,
@@ -415,9 +418,19 @@ def build_page_blocks(
                     default_font_size_pt=default_font_size_pt,
                 )
             )
+        run_buf.clear()
 
-    all_blocks: list[Block] = [*text_and_borderless_blocks, *fixed_obstacles]
-    all_blocks.sort(key=lambda b: (b.bbox.y0, b.bbox.x0))
+    for ln in clean_lines:
+        while obs_idx < len(fixed_obstacles) and fixed_obstacles[obs_idx].bbox.cy <= ln.bbox.y0 + 2.0:
+            emit_run()
+            all_blocks.append(fixed_obstacles[obs_idx])
+            obs_idx += 1
+        run_buf.append(ln)
+    emit_run()
+    while obs_idx < len(fixed_obstacles):
+        all_blocks.append(fixed_obstacles[obs_idx])
+        obs_idx += 1
+
     return all_blocks, margins
 
 
@@ -600,7 +613,10 @@ def _detect_alignment(
     if (
         avg_left > 0.08 * content_width
         and avg_right > 0.08 * content_width
-        and all(abs(lg - rg) <= 0.09 * content_width for lg, rg in zip(left_gaps, right_gaps))
+        and all(
+            abs(lg - rg) <= 0.09 * content_width
+            for lg, rg in zip(left_gaps, right_gaps, strict=True)
+        )
     ):
         return TextAlignment.CENTER
 
@@ -751,6 +767,21 @@ def _lines_to_semantic_blocks(
     if not lines:
         return []
 
+    # Column-aware right edge. In a multi-column page every column legitimately stops far
+    # short of the page margin, so "this line ended early => new paragraph" must be measured
+    # against the right edge of the line's own column, grouped by its left edge.
+    buckets: dict[int, list[float]] = {}
+    for ln in lines:
+        buckets.setdefault(int(round(ln.bbox.x0 / 6.0)), []).append(ln.bbox.x1)
+    column_right: dict[int, float] = {}
+    for key, x1s in buckets.items():
+        if len(x1s) >= 2:
+            x1s = sorted(x1s)
+            column_right[key] = x1s[min(len(x1s) - 1, int(0.8 * (len(x1s) - 1)))]
+
+    def _column_right(line: TextLine) -> float:
+        return column_right.get(int(round(line.bbox.x0 / 6.0)), content_right)
+
     blocks: list[Block] = []
     n = len(lines)
     i = 0
@@ -837,8 +868,9 @@ def _lines_to_semantic_blocks(
                 # Absorb wrapped continuation lines belonging to this bullet item
                 k = j + 1
                 while k < n:
-                    # Previous line in this bullet item must have reached near the right margin to wrap
-                    if item_boxes[-1].x1 < content_right - 5.2 * median_line_h:
+                    # Previous line in this bullet item must have reached near its column's right
+                    # edge for the next line to be a wrapped continuation
+                    if item_boxes[-1].x1 < _column_right(curr_ln) - 5.2 * median_line_h:
                         break
                     cont_ln = lines[k]
                     v_gap = cont_ln.bbox.y0 - item_boxes[-1].y1
@@ -915,8 +947,8 @@ def _lines_to_semantic_blocks(
             if abs(nxt.dominant_font_size - prev_ln.dominant_font_size) > 1.8:
                 break
 
-            # If previous line stopped well short of the right edge, it ended a paragraph
-            para_right_edge = max(content_right - 24.0, max(pl.bbox.x1 for pl in para_lines))
+            # If previous line stopped well short of its column's right edge, the paragraph ended
+            para_right_edge = max(_column_right(prev_ln) - 24.0, max(pl.bbox.x1 for pl in para_lines))
             if prev_ln.bbox.x1 < para_right_edge - 4.8 * median_line_h:
                 break
 
@@ -970,3 +1002,203 @@ def _lines_to_semantic_blocks(
         i = j
 
     return blocks
+
+
+# ---------------------------------------------------------------------------
+# Reading order for native digital pages (multi-column layouts)
+# ---------------------------------------------------------------------------
+
+
+def order_lines_reading_order(lines: list[TextLine], page_width_pt: float) -> list[TextLine]:
+    """Order digital ``TextLine`` objects in human reading order.
+
+    Native PDFs interleave the text of parallel columns on the same baseline, so simply
+    sorting by ``(y, x)`` produces "left half of line 1, right half of line 1, left half of
+    line 2, ...". This detects a vertical gutter and returns every column top-to-bottom
+    before moving to the next column, while keeping full-width bands (titles, banners) in
+    place.
+    """
+    if len(lines) < 6 or page_width_pt <= 100:
+        return sorted(lines, key=lambda ln: (ln.bbox.y0, ln.bbox.x0))
+
+    max_body_width = 0.78 * page_width_pt
+    body = [ln for ln in lines if ln.bbox.width <= max_body_width]
+
+    def count_sides(gx: float) -> tuple[int, int, int]:
+        crossing = left = right = 0
+        for ln in body:
+            if ln.bbox.x0 < gx - 3.0 and ln.bbox.x1 > gx + 3.0:
+                crossing += 1
+            elif ln.bbox.x1 <= gx + 3.0:
+                left += 1
+            elif ln.bbox.x0 >= gx - 3.0:
+                right += 1
+        return crossing, left, right
+
+    best_gutter: float | None = None
+    best_score = 0.0
+    for step in range(40, 61):
+        gx = (step / 100.0) * page_width_pt
+        crossing, left, right = count_sides(gx)
+        if crossing > 0 or left < 4 or right < 4:
+            continue
+        score = float(min(left, right))
+        if score > best_score:
+            best_score = score
+            best_gutter = gx
+
+    if best_gutter is None:
+        return sorted(lines, key=lambda ln: (ln.bbox.y0, ln.bbox.x0))
+
+    ordered: list[TextLine] = []
+    col_left: list[TextLine] = []
+    col_right: list[TextLine] = []
+
+    def flush() -> None:
+        if col_left:
+            ordered.extend(sorted(col_left, key=lambda ln: (ln.bbox.y0, ln.bbox.x0)))
+            col_left.clear()
+        if col_right:
+            ordered.extend(sorted(col_right, key=lambda ln: (ln.bbox.y0, ln.bbox.x0)))
+            col_right.clear()
+
+    for ln in sorted(lines, key=lambda ln: (ln.bbox.y0, ln.bbox.x0)):
+        spans_gutter = ln.bbox.x0 < best_gutter - 3.0 and ln.bbox.x1 > best_gutter + 3.0
+        if spans_gutter:
+            flush()
+            ordered.append(ln)
+        elif ln.bbox.cx <= best_gutter:
+            col_left.append(ln)
+        else:
+            col_right.append(ln)
+    flush()
+
+    # Keep any line whose ordering was lost (defensive) at the end.
+    if len(ordered) != len(lines):
+        seen = {id(ln) for ln in ordered}
+        ordered.extend(ln for ln in lines if id(ln) not in seen)
+    return ordered
+
+
+# ---------------------------------------------------------------------------
+# Running headers / footers / page numbers
+# ---------------------------------------------------------------------------
+
+_HEADER_BAND = 0.12
+_FOOTER_BAND = 0.12
+
+
+@dataclass
+class RunningFurniture:
+    """A header/footer line that repeats across pages."""
+
+    band: str  # "header" or "footer"
+    key: str  # normalized text used for matching
+    text: str  # representative original text
+    is_page_number: bool = False
+
+
+def normalize_furniture_text(text: str) -> str:
+    """Normalize a candidate header/footer line for cross-page matching."""
+    import unicodedata
+
+    norm = unicodedata.normalize("NFKC", text).strip().lower()
+    norm = re.sub(r"\d+", "#", norm)
+    norm = re.sub(r"[\s\u00a0]+", " ", norm)
+    return norm.strip(" .-–—_|:")
+
+
+def _is_page_number_key(key: str) -> bool:
+    if not key:
+        return False
+    stripped = re.sub(r"[\s#.,:;|/\-–—()\[\]]", "", key)
+    if stripped == "":
+        return True
+    return bool(re.fullmatch(r"(page|p|pg|seite|página|pagina)?\s*#?(\s*(of|/|von|de)\s*#?)?", key))
+
+
+def _band_of(line: TextLine, page_height_pt: float) -> str | None:
+    if page_height_pt <= 0:
+        return None
+    if line.bbox.y1 <= _HEADER_BAND * page_height_pt:
+        return "header"
+    if line.bbox.y0 >= (1.0 - _FOOTER_BAND) * page_height_pt:
+        return "footer"
+    return None
+
+
+def detect_running_furniture(pages: list[PageIR]) -> list[RunningFurniture]:
+    """Find text that repeats in the top/bottom band of (nearly) every page.
+
+    A single-page document cannot have running furniture, so detection requires at least
+    two pages and a line must appear on at least half of them.
+    """
+    if len(pages) < 2:
+        return []
+
+    counts: dict[tuple[str, str], set[int]] = {}
+    samples: dict[tuple[str, str], str] = {}
+    for page in pages:
+        for line in page.text_lines:
+            band = _band_of(line, page.height_pt)
+            if band is None:
+                continue
+            key = normalize_furniture_text(line.text)
+            if not key:
+                continue
+            counts.setdefault((band, key), set()).add(page.page_number)
+            samples.setdefault((band, key), line.text)
+
+    threshold = max(2, int(0.5 * len(pages) + 0.5))
+    furniture: list[RunningFurniture] = []
+    for (band, key), page_numbers in counts.items():
+        if len(page_numbers) < threshold:
+            continue
+        furniture.append(
+            RunningFurniture(
+                band=band,
+                key=key,
+                text=samples[(band, key)],
+                is_page_number=_is_page_number_key(key),
+            )
+        )
+    furniture.sort(key=lambda f: (f.band, f.key))
+    return furniture
+
+
+def strip_running_furniture(page: PageIR, furniture: list[RunningFurniture]) -> int:
+    """Remove furniture lines (and blocks made only of them) from ``page``.
+
+    Returns the number of lines removed.
+    """
+    if not furniture:
+        return 0
+    keys = {(f.band, f.key) for f in furniture}
+    keep: list[TextLine] = []
+    removed: list[TextLine] = []
+    for line in page.text_lines:
+        band = _band_of(line, page.height_pt)
+        key = normalize_furniture_text(line.text) if band is not None else ""
+        if band is not None and (band, key) in keys:
+            removed.append(line)
+        else:
+            keep.append(line)
+
+    if not removed:
+        return 0
+
+    page.text_lines = keep
+    removed_boxes = [ln.bbox.expanded(1.0) for ln in removed]
+
+    def is_furniture_block(block: Block) -> bool:
+        text = getattr(block, "text", "")
+        if not text:
+            return False
+        if block.bbox.intersection_area(BBox.union_all(removed_boxes)) <= 0.0:
+            return False
+        return any(
+            block.bbox.overlap_ratio(box) >= 0.7 for box in removed_boxes
+        )
+
+    page.blocks = [b for b in page.blocks if not is_furniture_block(b)]
+    return len(removed)

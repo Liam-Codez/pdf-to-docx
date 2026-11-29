@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 
 import pymupdf
 
 from .config import ConversionConfig
-from .layout import build_page_blocks
+from .layout import build_page_blocks, order_lines_reading_order
 from .models import (
     BBox,
-     ImageBlock,
+    ImageBlock,
     PageIR,
     TableBlock,
     TableCellData,
@@ -20,8 +21,14 @@ from .models import (
     TextSpan,
 )
 
+logger = logging.getLogger(__name__)
+
 _SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 _CID_RE = re.compile(r"\(cid:\d+\)")
+
+#: Minimum fraction of a page that must carry real text before a page is treated as digital
+#: even when it is dominated by a large image (covers, posters, brochures).
+_MIN_DIGITAL_TEXT_AREA_RATIO = 0.004
 
 
 def map_pdf_font_to_word(raw_font: str | None, default_font: str = "Calibri") -> str:
@@ -64,6 +71,21 @@ def int_color_to_rgb(color_int: int | None) -> tuple[int, int, int] | None:
     return (r, g, b)
 
 
+def _unrotated_page_size(page: pymupdf.Page) -> tuple[float, float]:
+    """Return the page size in the coordinate system PyMuPDF uses for text and images.
+
+    ``page.rect`` is the *rotated* (as-displayed) rectangle, while ``get_text`` and
+    ``get_image_info`` report coordinates in the unrotated page space. Using the rotated
+    size would place every element wrongly on ``/Rotate 90``/``270`` pages, so the output
+    page is normalized to the unrotated orientation (the document is effectively
+    "de-rotated", which is what you want when editing it in Word).
+    """
+    rect = page.rect
+    if int(page.rotation) % 180 == 0:
+        return float(rect.width), float(rect.height)
+    return float(rect.height), float(rect.width)
+
+
 def is_page_scanned(page: pymupdf.Page) -> bool:
     """Determine whether a PDF page is image-based/scanned (or font-corrupted) and requires OCR."""
     rect = page.rect
@@ -88,15 +110,23 @@ def is_page_scanned(page: pymupdf.Page) -> bool:
         max_single_img_cov = max(max_single_img_cov, cov)
         total_img_cov += cov
 
-    # Pure image/scanned page: virtually no digital text and contains raster image(s)
-    if alpha_count < 15 and (len(img_infos) >= 1 or total_img_cov > 0.05):
-        return True
+    # Measure how much of the page carries a real text layer. A designed digital page
+    # (cover, brochure, poster) has a large image but its text is still spread over the page,
+    # whereas a scan only carries a small digital stamp/watermark.
+    text_area = 0.0
+    for block in page.get_text("blocks"):
+        bb = BBox(*[float(v) for v in block[:4]])
+        text_area += bb.intersection_area(page_bbox)
+    text_area_ratio = text_area / page_area
 
-    # Full-page raster scan with only a tiny digital stamp/watermark/footer
-    if max_single_img_cov >= 0.62 and alpha_count < 45:
-        return True
+    if alpha_count < 8:
+        return bool(img_infos) and total_img_cov > 0.03
 
-    return False
+    if text_area_ratio >= _MIN_DIGITAL_TEXT_AREA_RATIO:
+        return False
+
+    # Almost no real text area: treat as a scan if a raster dominates the page.
+    return max_single_img_cov >= 0.45 or total_img_cov >= 0.55
 
 
 def extract_digital_page(
@@ -106,9 +136,7 @@ def extract_digital_page(
     config: ConversionConfig,
 ) -> PageIR:
     """Extract tables, embedded figures, and rich styled text from a native digital PDF page."""
-    rect = page.rect
-    width_pt = float(rect.width)
-    height_pt = float(rect.height)
+    width_pt, height_pt = _unrotated_page_size(page)
 
     tables: list[TableBlock] = []
     if config.detect_tables:
@@ -118,7 +146,8 @@ def extract_digital_page(
     if config.preserve_figures:
         images = _extract_digital_images(doc, page, tables)
 
-    lines = _extract_digital_lines(page, tables, config)
+    lines = _extract_digital_lines(page, tables, config, width_pt)
+    lines = order_lines_reading_order(lines, width_pt)
 
     blocks, margins = build_page_blocks(
         lines=lines,
@@ -141,17 +170,53 @@ def extract_digital_page(
         margin_bottom=margins[3],
         is_scanned=False,
         blocks=blocks,
+        text_lines=lines,
     )
+
+
+def _horizontal_rules(page: pymupdf.Page) -> list[tuple[float, float, float]]:
+    """Collect horizontal vector rules as ``(y, x0, x1)`` tuples."""
+    rules: list[tuple[float, float, float]] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not read page drawings: %s", exc)
+        return rules
+    for drawing in drawings:
+        for item in drawing.get("items", []):
+            if item[0] == "l":
+                p1, p2 = item[1], item[2]
+                if abs(p1.y - p2.y) <= 0.6:
+                    rules.append((0.5 * (p1.y + p2.y), min(p1.x, p2.x), max(p1.x, p2.x)))
+            elif item[0] == "re":
+                r = item[1]
+                rules.append((r.y0, r.x0, r.x1))
+                rules.append((r.y1, r.x0, r.x1))
+    return rules
+
+
+def _rule_covers(rules: list[tuple[float, float, float]], y: float, x0: float, x1: float) -> bool:
+    width = max(0.5, x1 - x0)
+    for ry, rx0, rx1 in rules:
+        if abs(ry - y) > 1.5:
+            continue
+        overlap = min(rx1, x1) - max(rx0, x0)
+        if overlap >= 0.9 * width:
+            return True
+    return False
 
 
 def _extract_digital_tables(page: pymupdf.Page, config: ConversionConfig) -> list[TableBlock]:
     """Extract ruled/vector tables using PyMuPDF's TableFinder, cleaning sliver border columns."""
     try:
         finder = page.find_tables()
-    except Exception:
+    except Exception as exc:  # pragma: no cover - PyMuPDF version dependent
+        logger.warning("Table detection failed on page %s: %s", page.number + 1, exc)
         return []
 
+    rules = _horizontal_rules(page)
     results: list[TableBlock] = []
+
     for tab in finder.tables:
         raw_grid = tab.extract()
         if not raw_grid or len(raw_grid) < 1:
@@ -211,24 +276,31 @@ def _extract_digital_tables(page: pymupdf.Page, config: ConversionConfig) -> lis
         if len(valid_rows) < 1:
             continue
 
+        def cell_value(row_idx: int, col_idx: int, grid: list[list[str]] = raw_grid) -> str:
+            row = grid[row_idx]
+            if col_idx >= len(row):
+                return ""
+            return row[col_idx] or ""
+
+        skipped: dict[tuple[int, int], int] = {}
         non_empty_count = 0
         cells_data: list[TableCellData] = []
         for new_r, orig_r in enumerate(valid_rows):
             is_header = new_r == 0 and len(valid_rows) >= 2
             c_ptr = 0
             while c_ptr < len(valid_cols):
+                if (new_r, c_ptr) in skipped:
+                    c_ptr += skipped[(new_r, c_ptr)]
+                    continue
+
                 orig_c = valid_cols[c_ptr]
-                raw_val = raw_grid[orig_r][orig_c] if orig_c < len(raw_grid[orig_r]) else ""
+                raw_val = cell_value(orig_r, orig_c)
 
                 # Detect horizontal merged cells (None in subsequent columns on same row)
                 span = 1
                 while c_ptr + span < len(valid_cols):
                     next_orig_c = valid_cols[c_ptr + span]
-                    next_val = (
-                        raw_grid[orig_r][next_orig_c]
-                        if next_orig_c < len(raw_grid[orig_r])
-                        else ""
-                    )
+                    next_val = raw_grid[orig_r][next_orig_c] if next_orig_c < len(raw_grid[orig_r]) else None
                     next_cell_rect = (
                         tab.rows[orig_r].cells[next_orig_c]
                         if next_orig_c < len(tab.rows[orig_r].cells)
@@ -244,7 +316,32 @@ def _extract_digital_tables(page: pymupdf.Page, config: ConversionConfig) -> lis
                     else:
                         break
 
-                clean_val = _clean_cell_string(raw_val or "")
+                clean_val = _clean_cell_string(raw_val)
+
+                # Detect vertical merges: no horizontal rule on the row boundary and exactly one
+                # of the two rows carries the text (a vertically spanned cell stores its content
+                # in a single row, either the first or the last one).
+                row_span = 1
+                if rules and span <= len(valid_cols) - c_ptr:
+                    cell_x0 = col_x0s[valid_cols[c_ptr]]
+                    cell_x1 = col_x1s[valid_cols[c_ptr + span - 1]]
+                    while new_r + row_span < len(valid_rows):
+                        lower_orig = valid_rows[new_r + row_span]
+                        boundary_y = float(tab.rows[lower_orig].bbox[1])
+                        if _rule_covers(rules, boundary_y, cell_x0, cell_x1):
+                            break
+                        lower_text = _clean_cell_string(
+                            " ".join(
+                                cell_value(lower_orig, valid_cols[c_ptr + k]) for k in range(span)
+                            )
+                        )
+                        if clean_val and lower_text:
+                            break
+                        if lower_text and not clean_val:
+                            clean_val = lower_text
+                        skipped[(new_r + row_span, c_ptr)] = span
+                        row_span += 1
+
                 if clean_val:
                     non_empty_count += 1
 
@@ -276,7 +373,7 @@ def _extract_digital_tables(page: pymupdf.Page, config: ConversionConfig) -> lis
                     TableCellData(
                         row=new_r,
                         col=c_ptr,
-                        row_span=1,
+                        row_span=row_span,
                         col_span=span,
                         spans=spans,
                         is_header=is_header,
@@ -297,7 +394,7 @@ def _extract_digital_tables(page: pymupdf.Page, config: ConversionConfig) -> lis
                 num_cols=len(valid_cols),
                 col_widths=col_widths,
                 cells=cells_data,
-                has_borders=True,
+                has_borders=bool(rules),
             )
         )
 
@@ -361,19 +458,22 @@ def _extract_digital_images(
         seen_xref_rects.add(dedup_key)
 
         try:
-            pix = pymupdf.Pixmap(doc, xref)
-            if pix.n - pix.alpha > 3:
-                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-            png_bytes = pix.tobytes("png")
-        except Exception:
+            png_bytes = _extract_png_with_alpha(doc, xref)
+        except Exception as exc:  # pragma: no cover - corrupt/unusual image streams
+            logger.warning(
+                "Skipping image xref=%s on page %s: %s", xref, page.number + 1, exc
+            )
+            continue
+        if not png_bytes:
             continue
 
+        placed = clipped
         images.append(
             ImageBlock(
-                bbox=clipped,
+                bbox=placed,
                 image_bytes=png_bytes,
-                width_pt=clipped.width,
-                height_pt=clipped.height,
+                width_pt=placed.width,
+                height_pt=placed.height,
                 ext="png",
                 alignment=TextAlignment.CENTER,
             )
@@ -383,10 +483,94 @@ def _extract_digital_images(
     return images
 
 
+def _extract_png_with_alpha(doc: pymupdf.Document, xref: int) -> bytes:
+    """Extract an image as PNG, preserving its soft mask (transparency).
+
+    ``pymupdf.Pixmap(doc, xref)`` returns the raw image without its ``/SMask``, which turns
+    transparent logos and icons into solid black rectangles. Applying the mask keeps them
+    looking like they do in the PDF.
+    """
+    pix = pymupdf.Pixmap(doc, xref)
+    try:
+        smask_xref = doc.xref_get_key(xref, "SMask")
+        if smask_xref[0] == "xref":
+            mask = pymupdf.Pixmap(doc, int(smask_xref[1].split()[0]))
+            if mask.n != 1:
+                mask = pymupdf.Pixmap(pymupdf.csGRAY, mask)
+            pix = pymupdf.Pixmap(pix, mask)
+    except Exception:  # pragma: no cover - malformed mask
+        logger.debug("Could not apply soft mask for xref=%s", xref)
+    if pix.n - pix.alpha > 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    return pix.tobytes("png")
+
+
+def _detect_span_gutter(spans: list[TextSpan], page_width_pt: float) -> float | None:
+    """Find a vertical gutter separating two text columns, if one exists.
+
+    PyMuPDF often reports the text of two parallel columns as a *single* line, so the gutter
+    has to be recovered from span geometry before the line can be split.
+    """
+    if len(spans) < 12 or page_width_pt <= 100:
+        return None
+
+    best: float | None = None
+    best_score = 0
+    for step in range(30, 71):
+        gx = (step / 100.0) * page_width_pt
+        left = right = crossing = 0
+        for sp in spans:
+            if sp.bbox.x0 < gx - 2.0 and sp.bbox.x1 > gx + 2.0:
+                crossing += 1
+            elif sp.bbox.x1 <= gx + 2.0:
+                left += 1
+            else:
+                right += 1
+        if left < 5 or right < 5:
+            continue
+        if crossing > max(2, int(0.05 * len(spans))):
+            continue
+        score = min(left, right)
+        if score > best_score:
+            best_score = score
+            best = gx
+    return best
+
+
+def _split_lines_at_gutter(lines: list[TextLine], gutter: float) -> list[TextLine]:
+    """Split lines whose spans fall on both sides of ``gutter`` into one line per column."""
+    out: list[TextLine] = []
+    for line in lines:
+        left_spans: list[TextSpan] = []
+        right_spans: list[TextSpan] = []
+        for sp in line.spans:
+            if sp.bbox.x0 < gutter - 2.0 and sp.bbox.x1 > gutter + 2.0:
+                # A single span crossing the gutter is genuine full-width content (e.g. a title)
+                left_spans = []
+                right_spans = []
+                break
+            if sp.bbox.cx <= gutter:
+                left_spans.append(sp)
+            else:
+                right_spans.append(sp)
+        if not left_spans or not right_spans:
+            out.append(line)
+            continue
+        for group in (left_spans, right_spans):
+            out.append(
+                TextLine(
+                    spans=group,
+                    bbox=BBox.union_all([s.bbox for s in group]),
+                )
+            )
+    return out
+
+
 def _extract_digital_lines(
     page: pymupdf.Page,
     tables: list[TableBlock],
     config: ConversionConfig,
+    page_width_pt: float = 0.0,
 ) -> list[TextLine]:
     table_boxes = [t.bbox.expanded(2.0) for t in tables]
     text_dict = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
@@ -444,16 +628,30 @@ def _extract_digital_lines(
                     )
                 )
 
-    # Merge co-linear horizontal lines within the same column (some PDFs emit two separate
-    # line dicts at identical Y for bold + normal fragments)
-    raw_lines.sort(key=lambda l: (l.bbox.cy, l.bbox.x0))
+    gutter: float | None = None
+    if page_width_pt > 0:
+        gutter = _detect_span_gutter([sp for ln in raw_lines for sp in ln.spans], page_width_pt)
+        if gutter is not None:
+            raw_lines = _split_lines_at_gutter(raw_lines, gutter)
+
+    # Merge co-linear horizontal fragments emitted as separate line dicts (e.g. a bold word
+    # followed by a normal word at the same baseline). Fragments must be genuinely adjacent:
+    # merging distant segments would fuse parallel columns into a single line.
+    raw_lines.sort(key=lambda ln: (ln.bbox.cy, ln.bbox.x0))
     merged_lines: list[TextLine] = []
     for ln in raw_lines:
         if merged_lines:
             prev = merged_lines[-1]
             min_h = max(5.0, min(prev.bbox.height, ln.bbox.height))
-            horiz_overlap = min(prev.bbox.x1, ln.bbox.x1) - max(prev.bbox.x0, ln.bbox.x0)
-            if abs(ln.bbox.cy - prev.bbox.cy) <= 0.40 * min_h and horiz_overlap < 2.0:
+            gap = ln.bbox.x0 - prev.bbox.x1
+            separated_by_gutter = (
+                gutter is not None and prev.bbox.x1 <= gutter + 1.0 and ln.bbox.x0 >= gutter - 1.0
+            )
+            if (
+                abs(ln.bbox.cy - prev.bbox.cy) <= 0.40 * min_h
+                and gap <= max(1.5, 0.75 * min_h)
+                and not separated_by_gutter
+            ):
                 combined = sorted([*prev.spans, *ln.spans], key=lambda s: s.bbox.x0)
                 merged_lines[-1] = TextLine(
                     spans=combined,
@@ -462,5 +660,5 @@ def _extract_digital_lines(
                 continue
         merged_lines.append(ln)
 
-    merged_lines.sort(key=lambda l: (l.bbox.y0, l.bbox.x0))
+    merged_lines.sort(key=lambda ln: (ln.bbox.y0, ln.bbox.x0))
     return merged_lines

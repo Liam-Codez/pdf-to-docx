@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Generated conversion output
+*.docx
+!examples/sample_converted_editable.docx
+converted_docx_documents.zip
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

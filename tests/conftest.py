@@ -13,6 +13,17 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from pdf_to_docx.ocr import RapidOCREngine, TesseractOCREngine
+
+requires_tesseract = pytest.mark.skipif(
+    not TesseractOCREngine.is_available(),
+    reason="system Tesseract binary is not installed",
+)
+requires_rapidocr = pytest.mark.skipif(
+    not RapidOCREngine.is_available(),
+    reason="rapidocr-onnxruntime is not installed",
+)
+
 
 def build_rich_digital_pdf(pdf_path: Path) -> Path:
     """Create a rich native digital PDF with headings, wrapped prose, hyphenation, bullets, and a table."""
@@ -102,6 +113,87 @@ def build_rich_digital_pdf(pdf_path: Path) -> Path:
     )
     story.append(tbl)
     doc.build(story)
+    return pdf_path
+
+
+def build_two_column_pdf(pdf_path: Path) -> Path:
+    """Two-column digital PDF (the classic case PyMuPDF reports as one fused line)."""
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("TwoCol", parent=styles["Normal"], fontName="Helvetica", fontSize=10, leading=13)
+    left = "<br/>".join(
+        [f"Left column line {i} has enough words to fill a visual line here." for i in range(12)]
+    )
+    right = "<br/>".join(
+        [f"Right column line {i} has enough words to fill a visual line here." for i in range(12)]
+    )
+    tbl = Table([[Paragraph(left, body), Paragraph(right, body)]], colWidths=[250, 250])
+    tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    doc = SimpleDocTemplate(
+        str(pdf_path), pagesize=letter, leftMargin=56, rightMargin=56, topMargin=56, bottomMargin=56
+    )
+    doc.build([Paragraph("Two Column Report Title", styles["Heading1"]), tbl])
+    return pdf_path
+
+
+def build_header_footer_pdf(pdf_path: Path, pages: int = 3) -> Path:
+    """Digital PDF with a running header, a running footer and page numbers."""
+    doc = pymupdf.open()
+    try:
+        for i in range(pages):
+            page = doc.new_page(width=612, height=792)
+            page.insert_text((72, 40), "ACME Corp Confidential - Internal Use Only", fontsize=9)
+            page.insert_text(
+                (72, 200),
+                f"Body paragraph number {i + 1} with unique content for the page. " * 3,
+                fontsize=11,
+            )
+            page.insert_text((520, 760), f"Page {i + 1} of {pages}", fontsize=9)
+        doc.save(str(pdf_path))
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def build_logo_pdf(pdf_path: Path) -> Path:
+    """Digital PDF with a transparent PNG logo (soft mask) and a caption."""
+    img = np.zeros((200, 200, 4), dtype=np.uint8)
+    cv2.circle(img, (100, 100), 70, (0, 0, 255, 255), -1)
+    ok, png = cv2.imencode(".png", img)
+    assert ok
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=400, height=400)
+        page.insert_image(pymupdf.Rect(100, 100, 300, 300), stream=png.tobytes())
+        page.insert_text((100, 350), "Caption under the logo", fontsize=12)
+        doc.save(str(pdf_path))
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def build_rotated_pdf(pdf_path: Path) -> Path:
+    """Page with /Rotate 90: text coordinates live in the unrotated page space."""
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=612, height=792)
+        for i in range(6):
+            page.insert_text((72, 120 + i * 30), f"Rotated page body line {i} that is fairly long", fontsize=12)
+        page.set_rotation(90)
+        doc.save(str(pdf_path))
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def build_merged_table_pdf(pdf_path: Path) -> Path:
+    """PDF whose table has a vertically merged cell (no rule between two rows)."""
+    tbl = Table(
+        [["Name", "Role"], ["Alice", "Lead"], ["Bob", "Dev"]],
+        colWidths=[150, 150],
+        rowHeights=[24, 24, 24],
+    )
+    tbl.setStyle(TableStyle([("SPAN", (0, 0), (0, 1)), ("GRID", (0, 0), (-1, -1), 1, colors.black)]))
+    SimpleDocTemplate(str(pdf_path), pagesize=letter).build([tbl])
     return pdf_path
 
 
@@ -204,3 +296,33 @@ def sample_hybrid_pdf(
         d2.close()
         merged.close()
     return out_path
+
+
+@pytest.fixture(scope="session")
+def two_column_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("two_column")
+    return build_two_column_pdf(base / "two_column.pdf")
+
+
+@pytest.fixture(scope="session")
+def header_footer_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("furniture")
+    return build_header_footer_pdf(base / "header_footer.pdf")
+
+
+@pytest.fixture(scope="session")
+def transparent_logo_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("logo")
+    return build_logo_pdf(base / "logo.pdf")
+
+
+@pytest.fixture(scope="session")
+def rotated_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("rotated")
+    return build_rotated_pdf(base / "rotated.pdf")
+
+
+@pytest.fixture(scope="session")
+def merged_table_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    base = tmp_path_factory.mktemp("merged")
+    return build_merged_table_pdf(base / "merged_table.pdf")
