@@ -8,10 +8,20 @@ import pymupdf
 import pytest
 from docx import Document
 
+from conftest import requires_rapidocr, requires_tesseract
 from pdf_to_docx import ConversionConfig, convert_pdf_to_docx
 
+ENGINE_MARKS = {"tesseract": requires_tesseract, "rapidocr": requires_rapidocr}
 
-@pytest.mark.parametrize("engine", ["tesseract", "rapidocr"])
+
+@pytest.mark.ocr
+@pytest.mark.parametrize(
+    "engine",
+    [
+        pytest.param("tesseract", marks=requires_tesseract),
+        pytest.param("rapidocr", marks=requires_rapidocr),
+    ],
+)
 def test_image_based_scanned_pdf_converts_to_editable_docx(
     sample_scanned_pdf: Path,
     tmp_path: Path,
@@ -29,6 +39,7 @@ def test_image_based_scanned_pdf_converts_to_editable_docx(
         config=ConversionConfig(
             ocr_mode="auto",
             ocr_engine=engine,  # type: ignore[arg-type]
+            layout_mode="flow",
             dpi=300,
             deskew=True,
             detect_tables=True,

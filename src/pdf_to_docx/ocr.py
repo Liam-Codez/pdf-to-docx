@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import unicodedata
@@ -11,6 +12,8 @@ import cv2
 import numpy as np
 
 from .config import OCREngineType
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -44,6 +47,8 @@ def clean_ocr_text(text: str) -> str:
 
 class BaseOCREngine:
     name: str = "base"
+    #: True when the engine honours the ``language`` setting.
+    supports_language: bool = False
 
     def recognize(self, gray_or_rgb: np.ndarray, min_confidence: float = 0.30) -> list[OCRBox]:
         raise NotImplementedError
@@ -53,13 +58,15 @@ class TesseractOCREngine(BaseOCREngine):
     """Word-level OCR backed by Tesseract 5 LSTM."""
 
     name = "tesseract"
+    supports_language = True
 
-    def __init__(self, language: str = "eng", psm: int = 3) -> None:
+    def __init__(self, language: str = "eng", psm: int = 3, timeout_s: float = 60.0) -> None:
         import pytesseract
 
         self._pytesseract = pytesseract
         self.language = language
         self.psm = psm
+        self.timeout_s = timeout_s
 
     @staticmethod
     def is_available() -> bool:
@@ -68,12 +75,22 @@ class TesseractOCREngine(BaseOCREngine):
     def recognize(self, gray_or_rgb: np.ndarray, min_confidence: float = 0.30) -> list[OCRBox]:
         Output = self._pytesseract.Output
         config_str = f"--oem 3 --psm {self.psm}"
-        data = self._pytesseract.image_to_data(
-            gray_or_rgb,
-            lang=self.language,
-            config=config_str,
-            output_type=Output.DICT,
-        )
+        try:
+            data = self._pytesseract.image_to_data(
+                gray_or_rgb,
+                lang=self.language,
+                config=config_str,
+                output_type=Output.DICT,
+                timeout=self.timeout_s,
+            )
+        except RuntimeError as exc:
+            # pytesseract raises RuntimeError on timeout; a pathological page must never
+            # hang the whole conversion.
+            logger.warning("Tesseract did not finish within %.0fs (%s); skipping page.", self.timeout_s, exc)
+            return []
+        except Exception as exc:  # e.g. TesseractNotFoundError, missing language pack
+            logger.warning("Tesseract OCR failed: %s", exc)
+            return []
 
         boxes: list[OCRBox] = []
         n = len(data["text"])
@@ -127,14 +144,19 @@ class TesseractOCREngine(BaseOCREngine):
 
 
 class RapidOCREngine(BaseOCREngine):
-    """Cross-platform neural OCR backed by RapidOCR (PaddleOCR ONNX models)."""
+    """Cross-platform neural OCR backed by RapidOCR (PaddleOCR ONNX models).
+
+    The bundled models are trained for English + Chinese; the ``language`` setting does not
+    apply (a warning is emitted by :func:`create_ocr_engine` when it is set to anything else).
+    """
 
     name = "rapidocr"
 
-    def __init__(self) -> None:
+    def __init__(self, timeout_s: float = 60.0) -> None:
         from rapidocr_onnxruntime import RapidOCR
 
         self._engine = RapidOCR(intra_op_num_threads=2)
+        self.timeout_s = timeout_s
 
     @staticmethod
     def is_available() -> bool:
@@ -142,7 +164,7 @@ class RapidOCREngine(BaseOCREngine):
             import rapidocr_onnxruntime  # noqa: F401
 
             return True
-        except ImportError:
+        except Exception:
             return False
 
     def recognize(self, gray_or_rgb: np.ndarray, min_confidence: float = 0.30) -> list[OCRBox]:
@@ -176,7 +198,11 @@ class RapidOCREngine(BaseOCREngine):
             )
         inv_scale = 1.0 / scale
 
-        result, _ = self._engine(img)
+        try:
+            result, _ = self._engine(img)
+        except Exception as exc:  # pragma: no cover - engine specific failures
+            logger.warning("RapidOCR failed on a page: %s", exc)
+            return []
         if not result:
             return []
 
@@ -242,27 +268,43 @@ class RapidOCREngine(BaseOCREngine):
         return boxes
 
 
-def create_ocr_engine(engine_type: OCREngineType = "auto", language: str = "eng") -> BaseOCREngine:
+def create_ocr_engine(
+    engine_type: OCREngineType = "auto",
+    language: str = "eng",
+    timeout_s: float = 60.0,
+) -> BaseOCREngine:
     """Instantiate the requested OCR engine with automatic fallback."""
     if engine_type == "tesseract":
         if not TesseractOCREngine.is_available():
             raise RuntimeError(
                 "Tesseract OCR binary not found on PATH. Install tesseract-ocr or use --ocr-engine rapidocr."
             )
-        return TesseractOCREngine(language=language)
+        return TesseractOCREngine(language=language, timeout_s=timeout_s)
 
     if engine_type == "rapidocr":
         if not RapidOCREngine.is_available():
             raise RuntimeError(
                 "rapidocr-onnxruntime is not installed. Run `pip install rapidocr-onnxruntime`."
             )
-        return RapidOCREngine()
+        if language and language != "eng":
+            logger.warning(
+                "RapidOCR ships English/Chinese models only; language=%r is ignored. "
+                "Use --ocr-engine tesseract for other languages.",
+                language,
+            )
+        return RapidOCREngine(timeout_s=timeout_s)
 
     # engine_type == "auto"
     if TesseractOCREngine.is_available():
-        return TesseractOCREngine(language=language)
+        return TesseractOCREngine(language=language, timeout_s=timeout_s)
     if RapidOCREngine.is_available():
-        return RapidOCREngine()
+        if language and language != "eng":
+            logger.warning(
+                "RapidOCR ships English/Chinese models only; language=%r is ignored. "
+                "Install tesseract-ocr for other languages.",
+                language,
+            )
+        return RapidOCREngine(timeout_s=timeout_s)
 
     raise RuntimeError(
         "No OCR engine available. Install `rapidocr-onnxruntime` or system `tesseract-ocr`."

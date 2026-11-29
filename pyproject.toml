@@ -4,20 +4,31 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf-to-docx-clean"
-version = "1.0.0"
-description = "Convert native digital and image-based/scanned PDFs into clean, genuinely editable Microsoft Word (.docx) documents."
+version = "1.1.0"
+description = "Convert digital, scanned and hybrid PDFs into Word documents that look like the PDF — or into clean reflowable prose."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
-    { name = "Document Engineering" }
+    { name = "pdf-to-docx contributors" },
 ]
-keywords = ["pdf", "docx", "word", "ocr", "scanned-pdf", "document-conversion", "table-extraction"]
+keywords = [
+    "pdf",
+    "docx",
+    "word",
+    "ocr",
+    "pdf-to-word",
+    "scanned-pdf",
+    "document-conversion",
+    "layout-preservation",
+    "table-extraction",
+]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -32,28 +43,84 @@ dependencies = [
     "python-docx>=1.1.0",
     "opencv-python>=4.8.0",
     "numpy>=1.24.0",
-    "Pillow>=10.0.0",
-    "pytesseract>=0.3.10",
-    "rapidocr-onnxruntime>=1.3.0",
-    "rich>=13.0.0",
-    "streamlit>=1.35.0",
-    "pandas>=2.0.0",
 ]
 
 [project.optional-dependencies]
+tesseract = ["pytesseract>=0.3.10"]
+ocr = [
+    "pytesseract>=0.3.10",
+    "rapidocr-onnxruntime>=1.3.0",
+]
+ui = [
+    "streamlit>=1.49.0",
+    "pandas>=2.0.0",
+    "rich>=13.0.0",
+]
 dev = [
     "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
     "reportlab>=4.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "rapidocr-onnxruntime>=1.3.0",
+    "pytesseract>=0.3.10",
+    "streamlit>=1.49.0",
+    "pandas>=2.0.0",
+    "rich>=13.0.0",
 ]
 
 [project.scripts]
 pdf-to-docx = "pdf_to_docx.cli:main"
 pdf-to-docx-ui = "pdf_to_docx.cli:launch_ui"
 
+[project.urls]
+Homepage = "https://github.com/Liam-Codez/pdf-to-docx"
+Documentation = "https://github.com/Liam-Codez/pdf-to-docx#readme"
+Issues = "https://github.com/Liam-Codez/pdf-to-docx/issues"
+Changelog = "https://github.com/Liam-Codez/pdf-to-docx/blob/main/CHANGELOG.md"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pdf_to_docx = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-q"
+addopts = "-q --strict-markers"
+filterwarnings = ["error::DeprecationWarning:pdf_to_docx.*"]
+markers = [
+    "ocr: end-to-end tests that need an installed OCR engine (Tesseract or RapidOCR)",
+]
+
+[tool.coverage.run]
+source = ["pdf_to_docx"]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RET"]
+ignore = [
+    "E501",   # long lines are formatted by hand in docstrings/help text
+    "RET504", # explicit temporary improves readability in the layout code
+    "SIM108", # ternaries hurt readability in the table geometry code
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/pdf_to_docx"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true

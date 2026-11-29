@@ -1,7 +1,12 @@
-"""Generate a realistic image-based (scanned) sample PDF and convert it to editable DOCX."""
+"""Generate a realistic image-based (scanned) sample PDF and convert it to DOCX.
+
+    python examples/generate_samples.py                # flow layout (editable prose)
+    python examples/generate_samples.py --layout exact --no-save-pdf
+"""
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 import cv2
@@ -158,8 +163,16 @@ def create_sample_scanned_pdf(scanned_pdf_path: Path) -> None:
         tmp_digital.unlink(missing_ok=True)
 
 
-def main() -> None:
-    examples_dir = Path(__file__).resolve().parent
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--layout", choices=["exact", "flow"], default="flow", help="output layout mode")
+    parser.add_argument("--out-dir", type=Path, default=None, help="where to write the outputs")
+    parser.add_argument("--dpi", type=int, default=300, help="OCR render resolution")
+    parser.add_argument("--no-save-pdf", action="store_true", help="only write the .docx")
+    args = parser.parse_args(argv)
+
+    examples_dir = args.out_dir or Path(__file__).resolve().parent
+    examples_dir.mkdir(parents=True, exist_ok=True)
     scanned_pdf = examples_dir / "sample_scanned_input.pdf"
     editable_docx = examples_dir / "sample_converted_editable.docx"
 
@@ -167,9 +180,21 @@ def main() -> None:
     result = convert_pdf_to_docx(
         scanned_pdf,
         editable_docx,
-        config=ConversionConfig(ocr_mode="auto", dpi=300, deskew=True, detect_tables=True),
+        config=ConversionConfig(
+            layout_mode=args.layout,
+            ocr_mode="auto",
+            dpi=args.dpi,
+            deskew=True,
+            detect_tables=True,
+        ),
     )
-    print(f"Created image-based PDF : {scanned_pdf}")
+    if args.no_save_pdf:
+        scanned_pdf.unlink(missing_ok=True)
+        created_label = "(discarded)"
+    else:
+        created_label = str(scanned_pdf)
+    print(f"Layout mode             : {result.layout_mode}")
+    print(f"Created image-based PDF : {created_label}")
     print(f"Converted editable DOCX : {editable_docx}")
     print(
         f"Stats -> pages={result.total_pages} (scanned={result.scanned_pages}), "

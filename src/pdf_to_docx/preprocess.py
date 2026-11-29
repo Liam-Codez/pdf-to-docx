@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import cv2
@@ -38,9 +37,8 @@ def trim_scanner_border_artifacts(gray: np.ndarray) -> np.ndarray:
         touches_top = y <= 2 and (y + ch) <= margin_y * 2 and cw > 0.15 * w
         touches_bottom = (y + ch) >= (h - 3) and y >= (h - margin_y * 2) and cw > 0.15 * w
 
-        if touches_left or touches_right or touches_top or touches_bottom:
-            if area < 0.08 * (w * h):
-                cleaned[labels == lbl] = 255
+        if (touches_left or touches_right or touches_top or touches_bottom) and area < 0.08 * (w * h):
+            cleaned[labels == lbl] = 255
 
     return cleaned
 
@@ -74,6 +72,7 @@ def detect_skew_angle(gray: np.ndarray, max_angle_deg: float = 15.0) -> float:
     center = (iw / 2.0, ih / 2.0)
 
     def score_angle(deg: float) -> float:
+        rotated: np.ndarray
         if abs(deg) < 1e-5:
             rotated = interior
         else:

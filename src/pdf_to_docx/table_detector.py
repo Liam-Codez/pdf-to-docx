@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import cv2
@@ -9,6 +10,8 @@ import numpy as np
 
 from .models import BBox, TableBlock, TableCellData, TextAlignment, TextLine, TextSpan
 from .ocr import BaseOCREngine, OCRBox, TesseractOCREngine
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -172,6 +175,31 @@ def detect_ruled_tables_in_image(
                     merged_owner[(r, c + k)] = (r, c)
                 c += span
 
+        # Detect vertical merges: no horizontal rule on the row boundary *and* no ink in the
+        # cell below, which is how vertically spanned cells appear in a rendered scan.
+        cell_row_span: dict[tuple[int, int], int] = {}
+        covered_cells: set[tuple[int, int]] = set()
+        for (r, c), span in sorted(cell_col_span.items()):
+            if (r, c) in covered_cells:
+                continue
+            row_span = 1
+            while r + row_span < num_rows:
+                boundary_y = row_ys[r + row_span]
+                if _has_horizontal_rule(sub_h, boundary_y, col_xs[c], col_xs[c + span]):
+                    break
+                lower_has_ink = _cell_has_ink(
+                    clean_crop,
+                    off_y + row_ys[r + row_span] + 3,
+                    off_y + row_ys[r + row_span + 1] - 3,
+                    off_x + col_xs[c] + 3,
+                    off_x + col_xs[c + span] - 3,
+                )
+                if lower_has_ink:
+                    break
+                covered_cells.add((r + row_span, c))
+                row_span += 1
+            cell_row_span[(r, c)] = row_span
+
         # Pass 1: Whole-table OCR on line-erased crop
         crop_boxes = ocr_engine.recognize(clean_crop, min_confidence=min_confidence)
         cell_boxes: dict[tuple[int, int], list[OCRBox]] = {}
@@ -226,6 +254,9 @@ def detect_ruled_tables_in_image(
         cells_data: list[TableCellData] = []
 
         for (r, c), span in sorted(cell_col_span.items()):
+            if (r, c) in covered_cells:
+                continue
+            row_span = cell_row_span.get((r, c), 1)
             boxes_in_cell = cell_boxes.get((r, c), [])
             cell_text, avg_conf = _assemble_cell_text(boxes_in_cell)
             if boxes_in_cell:
@@ -234,7 +265,7 @@ def detect_ruled_tables_in_image(
             cell_x0_pt = (tx + col_xs[c]) * px_to_pt
             cell_y0_pt = (ty + row_ys[r]) * px_to_pt
             cell_x1_pt = (tx + col_xs[c + span]) * px_to_pt
-            cell_y1_pt = (ty + row_ys[r + 1]) * px_to_pt
+            cell_y1_pt = (ty + row_ys[r + row_span]) * px_to_pt
             cell_bbox = BBox(cell_x0_pt, cell_y0_pt, cell_x1_pt, cell_y1_pt)
 
             is_header = r == 0 and num_rows >= 2
@@ -273,7 +304,7 @@ def detect_ruled_tables_in_image(
                 TableCellData(
                     row=r,
                     col=c,
-                    row_span=1,
+                    row_span=row_span,
                     col_span=span,
                     spans=spans,
                     is_header=is_header,
@@ -307,6 +338,23 @@ def detect_ruled_tables_in_image(
 
     detected_tables.sort(key=lambda t: (t.px_bbox[1], t.px_bbox[0]))
     return detected_tables
+
+
+def _has_horizontal_rule(sub_h: np.ndarray, boundary_y: int, x0: int, x1: int) -> bool:
+    """Return True if a horizontal grid line spans [x0, x1) at ``boundary_y``."""
+    band = sub_h[max(0, boundary_y - 2) : boundary_y + 3, max(0, x0) : max(1, x1)]
+    if band.size == 0:
+        return True
+    coverage = float(np.count_nonzero(np.max(band, axis=0))) / max(1, band.shape[1])
+    return coverage >= 0.5
+
+
+def _cell_has_ink(crop: np.ndarray, y0: int, y1: int, x0: int, x1: int, min_ink: int = 18) -> bool:
+    """Return True if the requested crop region contains enough dark pixels to be text."""
+    region = crop[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
+    if region.size == 0:
+        return False
+    return int(np.count_nonzero(region < 190)) >= min_ink
 
 
 def _find_interval(bounds: list[int], val: float) -> int | None:

@@ -17,14 +17,21 @@ from docx.table import Table as DocxTable
 from docx.text.paragraph import Paragraph as DocxParagraph
 
 from .cli import parse_page_selection
-from .config import ConversionConfig, OCREngineType, OCRMode
+from .config import ConversionConfig, LayoutMode, OCREngineType, OCRMode
 from .converter import PDFToDocxConverter
 from .digital_extractor import is_page_scanned
 from .models import ConversionResult
 from .ocr import RapidOCREngine, TesseractOCREngine
 
-
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+#: Upper bound on files per batch: converted DOCX bytes are kept in the browser session.
+MAX_BATCH_FILES = 20
+
+
+def _split_option(label: str) -> str:
+    """Turn an ``"auto — description"`` selectbox label into the bare option name."""
+    return label.split(" — ")[0].strip()
 
 
 @dataclass
@@ -179,6 +186,21 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
     with st.sidebar:
         st.header("Conversion Settings")
 
+        layout_label = st.radio(
+            "Output Layout",
+            options=[
+                "exact — Look exactly like the PDF (recommended)",
+                "flow — Reflowable, easiest to edit",
+            ],
+            index=0,
+            help=(
+                "'exact' keeps every page at its original size and places each text line, image "
+                "and table at its original position. 'flow' merges lines into editable paragraphs "
+                "with native Word headings and lists."
+            ),
+        )
+        layout_mode: LayoutMode = "exact" if (layout_label or "").startswith("exact") else "flow"
+
         ocr_mode_label = st.selectbox(
             "OCR Mode",
             options=[
@@ -192,7 +214,7 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
                 "to high-DPI OCR + layout reconstruction on scanned or image-only pages."
             ),
         )
-        ocr_mode: OCRMode = ocr_mode_label.split(" — ")[0]  # type: ignore[assignment]
+        ocr_mode: OCRMode = _split_option(ocr_mode_label or "auto")  # type: ignore[assignment]
 
         ocr_engine_label = st.selectbox(
             "OCR Engine",
@@ -203,7 +225,7 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
             ],
             index=0,
         )
-        ocr_engine: OCREngineType = ocr_engine_label.split(" — ")[0]  # type: ignore[assignment]
+        ocr_engine: OCREngineType = _split_option(ocr_engine_label or "auto")  # type: ignore[assignment]
 
         dpi = st.slider(
             "Scan Render Resolution (DPI)",
@@ -229,6 +251,14 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
 
         st.divider()
         st.subheader("Layout & Cleanup")
+        keep_furniture = st.checkbox(
+            "Keep running headers/footers as body text",
+            value=False,
+            help=(
+                "Off (recommended): repeated page headers, footers and page numbers are detected and "
+                "moved into real Word headers/footers instead of being repeated in the body."
+            ),
+        )
         deskew = st.checkbox("Auto-deskew tilted scans", value=True)
         normalize_illum = st.checkbox("Normalize scan shadows & lighting", value=True)
         detect_tables = st.checkbox("Reconstruct editable Word tables", value=True)
@@ -264,6 +294,7 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
             return None, str(exc)
 
     config = ConversionConfig(
+        layout_mode=layout_mode,
         ocr_mode=ocr_mode,
         ocr_engine=ocr_engine,
         dpi=dpi,
@@ -273,8 +304,9 @@ def _render_sidebar() -> tuple[ConversionConfig | None, str | None]:
         detect_tables=detect_tables,
         preserve_figures=preserve_figures,
         page_breaks=page_breaks,
-        default_font=default_font,
+        default_font=default_font or "Calibri",
         default_font_size_pt=float(default_font_size),
+        detect_page_furniture=not keep_furniture,
         pages=selected_pages,
         password=password or None,
     )
@@ -296,9 +328,11 @@ def _find_sample_scanned_pdf() -> Path | None:
 def _convert_files_batch(
     named_pdfs: list[tuple[str, bytes]],
     config: ConversionConfig,
-) -> list[ConvertedDocumentBundle]:
+) -> tuple[list[ConvertedDocumentBundle], list[tuple[str, str]]]:
+    """Convert every uploaded PDF, isolating failures so one bad file cannot abort the batch."""
     converter = PDFToDocxConverter(config=config)
     bundles: list[ConvertedDocumentBundle] = []
+    failures: list[tuple[str, str]] = []
 
     status_text = st.empty()
     progress_bar = st.progress(0.0)
@@ -312,7 +346,14 @@ def _convert_files_batch(
             out_docx = tmp_root / f"{safe_stem}.docx"
             in_pdf.write_bytes(pdf_bytes)
 
-            def on_page_progress(done: int, total: int, page_num: int, is_ocr: bool) -> None:
+            def on_page_progress(
+                done: int,
+                total: int,
+                page_num: int,
+                is_ocr: bool,
+                file_idx: int = file_idx,
+                orig_name: str = orig_name,
+            ) -> None:
                 pipeline_label = "OCR + Layout Reconstruction" if is_ocr else "Native Digital Extraction"
                 overall_frac = ((file_idx - 1) + (done - 1) / max(1, total)) / max(1, total_files)
                 progress_bar.progress(min(0.99, overall_frac))
@@ -321,21 +362,24 @@ def _convert_files_batch(
                     f"via *{pipeline_label}*…"
                 )
 
-            res = converter.convert(in_pdf, out_docx, progress_callback=on_page_progress)
-            bundles.append(
-                ConvertedDocumentBundle(
-                    source_filename=orig_name,
-                    output_filename=f"{safe_stem}.docx",
-                    pdf_bytes=pdf_bytes,
-                    docx_bytes=out_docx.read_bytes(),
-                    result=res,
+            try:
+                res = converter.convert(in_pdf, out_docx, progress_callback=on_page_progress)
+                bundles.append(
+                    ConvertedDocumentBundle(
+                        source_filename=orig_name,
+                        output_filename=f"{safe_stem}.docx",
+                        pdf_bytes=pdf_bytes,
+                        docx_bytes=out_docx.read_bytes(),
+                        result=res,
+                    )
                 )
-            )
+            except Exception as exc:  # surfaced to the user instead of killing the batch
+                failures.append((orig_name, str(exc)))
 
     progress_bar.progress(1.0)
     status_text.empty()
     progress_bar.empty()
-    return bundles
+    return bundles, failures
 
 
 def _render_pdf_page_preview(pdf_bytes: bytes, page_index: int) -> tuple[bytes, int, bool, int]:
@@ -445,6 +489,13 @@ def _build_batch_zip(bundles: list[ConvertedDocumentBundle]) -> bytes:
 def _render_results_section(bundles: list[ConvertedDocumentBundle]) -> None:
     st.divider()
 
+    clear_col, _ = st.columns([1, 4])
+    with clear_col:
+        if st.button("Clear results", type="secondary", width="stretch"):
+            st.session_state["converted_bundles"] = []
+            st.session_state["converted_failures"] = []
+            st.rerun()
+
     if len(bundles) > 1:
         top_left, top_right = st.columns([3, 1])
         with top_left:
@@ -464,7 +515,7 @@ def _render_results_section(bundles: list[ConvertedDocumentBundle]) -> None:
                 width="stretch",
                 on_click="ignore",
             )
-        active = bundles[selected_idx]
+        active = bundles[selected_idx or 0]
     else:
         active = bundles[0]
 
@@ -475,7 +526,7 @@ def _render_results_section(bundles: list[ConvertedDocumentBundle]) -> None:
     m1.metric(
         "Pages Converted",
         f"{res.total_pages}",
-        f"{res.digital_pages} digital · {res.scanned_pages} OCR",
+        f"{res.digital_pages} digital · {res.scanned_pages} OCR · {res.layout_mode}",
     )
     m2.metric("Headings & Paragraphs", f"{res.headings_created + res.paragraphs_created}")
     m3.metric("Editable Lists", f"{res.lists_created}")
@@ -486,6 +537,20 @@ def _render_results_section(bundles: list[ConvertedDocumentBundle]) -> None:
         else "Digital"
     )
     m5.metric("OCR Confidence", conf_display, res.ocr_engine_used or "Vector")
+
+    if res.warnings:
+        with st.expander(f"⚠️ {len(res.warnings)} conversion warning(s)", expanded=False):
+            for warning in res.warnings:
+                st.warning(warning)
+
+    if res.page_furniture:
+        with st.expander("Detected running headers / footers", expanded=False):
+            st.caption(
+                "These repeating page items were moved out of the document body so they are not "
+                "duplicated on every page."
+            )
+            for item in res.page_furniture:
+                st.write(f"- {item}")
 
     # Side-by-side Source PDF vs Editable DOCX Preview
     col_pdf, col_docx = st.columns([1, 1.15], gap="large")
@@ -592,25 +657,43 @@ def run_app() -> None:
 
     if convert_clicked and uploaded_files:
         payloads = [(uf.name, uf.getvalue()) for uf in uploaded_files]
-        try:
-            st.session_state["converted_bundles"] = _convert_files_batch(payloads, config)
-            st.success(f"Successfully converted {len(payloads)} file(s) into clean, editable Word (.docx)!")
-        except Exception as exc:
-            st.error(f"Conversion failed: {exc}")
+        if len(payloads) > MAX_BATCH_FILES:
+            st.error(
+                f"Please convert at most {MAX_BATCH_FILES} files per run "
+                f"(received {len(payloads)}); the browser preview keeps every result in memory."
+            )
+        else:
+            try:
+                bundles, failures = _convert_files_batch(payloads, config)
+                st.session_state["converted_bundles"] = bundles
+                st.session_state["converted_failures"] = failures
+            except Exception as exc:
+                st.error(f"Conversion failed: {exc}")
+            else:
+                if failures:
+                    for name, message in failures:
+                        st.error(f"**{name}** could not be converted: {message}")
+                if bundles:
+                    st.success(
+                        f"Successfully converted {len(bundles)} file(s) into Word (.docx) "
+                        f"using **{config.layout_mode}** layout!"
+                    )
 
     elif try_sample_clicked and sample_path is not None:
         try:
-            payloads = [(sample_path.name, sample_path.read_bytes())]
-            st.session_state["converted_bundles"] = _convert_files_batch(payloads, config)
-            st.success(
-                "Converted the 2-page tilted/shadowed image-only sample PDF into an editable Word document!"
-            )
+            bundles, failures = _convert_files_batch([(sample_path.name, sample_path.read_bytes())], config)
+            st.session_state["converted_bundles"] = bundles
+            st.session_state["converted_failures"] = failures
+            if bundles:
+                st.success(
+                    "Converted the 2-page tilted/shadowed image-only sample PDF into a Word document!"
+                )
         except Exception as exc:
             st.error(f"Sample conversion failed: {exc}")
 
-    bundles: list[ConvertedDocumentBundle] = st.session_state.get("converted_bundles", [])
-    if bundles:
-        _render_results_section(bundles)
+    stored_bundles: list[ConvertedDocumentBundle] = st.session_state.get("converted_bundles", [])
+    if stored_bundles:
+        _render_results_section(stored_bundles)
 
 
 if __name__ == "__main__":

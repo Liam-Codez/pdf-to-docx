@@ -18,7 +18,7 @@ def test_hybrid_pdf_auto_detects_digital_and_scanned_pages(
     result = convert_pdf_to_docx(
         sample_hybrid_pdf,
         out_docx,
-        config=ConversionConfig(ocr_mode="auto"),
+        config=ConversionConfig(ocr_mode="auto", layout_mode="flow"),
     )
 
     assert out_docx.exists()

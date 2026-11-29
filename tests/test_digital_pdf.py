@@ -17,7 +17,7 @@ def test_digital_pdf_produces_clean_editable_docx(
     result = convert_pdf_to_docx(
         sample_digital_pdf,
         out_docx,
-        config=ConversionConfig(ocr_mode="auto"),
+        config=ConversionConfig(ocr_mode="auto", layout_mode="flow"),
     )
 
     assert out_docx.exists()

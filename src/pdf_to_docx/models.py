@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Union
 
 
 class TextAlignment(str, Enum):
@@ -227,7 +226,7 @@ class ImageBlock:
     alignment: TextAlignment = TextAlignment.CENTER
 
 
-Block = Union[HeadingBlock, ParagraphBlock, ListBlock, TableBlock, ImageBlock]
+Block = HeadingBlock | ParagraphBlock | ListBlock | TableBlock | ImageBlock
 
 
 @dataclass
@@ -241,6 +240,9 @@ class PageIR:
     margin_bottom: float = 54.0
     is_scanned: bool = False
     blocks: list[Block] = field(default_factory=list)
+    #: Raw visual lines in PDF point space. Used by the page-faithful ("exact") writer and
+    #: by cross-page page-furniture (header/footer) detection.
+    text_lines: list[TextLine] = field(default_factory=list)
     ocr_confidence: float | None = None
     skew_angle_deg: float = 0.0
 
@@ -261,3 +263,9 @@ class ConversionResult:
     lists_created: int
     average_ocr_confidence: float | None = None
     ocr_engine_used: str | None = None
+    layout_mode: str = "exact"
+    #: Non-fatal problems encountered during conversion (skipped pages, missing OCR text,
+    #: out-of-range page numbers, ...). An empty list means a clean conversion.
+    warnings: list[str] = field(default_factory=list)
+    #: Human-readable list of running headers/footers that were removed from the body.
+    page_furniture: list[str] = field(default_factory=list)
